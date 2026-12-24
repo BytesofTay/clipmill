@@ -174,6 +174,54 @@ def _hook_score(text: str) -> float:
     return score
 
 
+LEAD_FILLER = ("you know", "i mean", "all right", "basically", "so", "and", "but", "well", "okay", "ok",
+               "like", "yeah", "now", "alright", "um", "uh", "anyway", "right", "honestly", "look")
+NUMBER_WORD = re.compile(r"\b(two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion)\b")
+
+
+def _tidy(text: str) -> str:
+    """Drop throat-clearing from the front of a sentence: 'Basically, so the trick is' -> 'The trick is'."""
+    t = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        low = t.lower()
+        for f in LEAD_FILLER:
+            if low.startswith(f) and len(t) > len(f) and t[len(f)] in " ,":
+                rest = t[len(f):].lstrip(" ,")
+                if len(rest.split()) >= 3:
+                    t, changed = rest, True
+                    break
+    return t[:1].upper() + t[1:]
+
+
+def _shorten(text: str, max_words: int = 14) -> str:
+    ws = text.split()
+    if len(ws) <= max_words:
+        return text.rstrip(".,;:")
+    for k in range(max_words, 3, -1):  # prefer ending on a clause boundary
+        if ws[k - 1].endswith((",", ";", ":")):
+            return " ".join(ws[:k]).rstrip(",;:") + "…"
+    return " ".join(ws[:10]).rstrip(",;:") + "…"
+
+
+def _hook_line(clip_sents: list[dict]) -> str:
+    """The most hook-like sentence near the start of the clip (not just the first one)."""
+    best, best_score = "", -1e9
+    for k, sent in enumerate(clip_sents[:5]):
+        text = _tidy(sent["text"])
+        n = len(text.split())
+        if n < 3:
+            continue
+        toks = [_clean(w) for w in text.split()]
+        score = (_hook_score(text) + sum(t in POWER for t in toks) * 0.8
+                 + (1.0 if NUMBER_WORD.search(text.lower()) else 0.0)
+                 + (1.0 if n <= 10 else 0.0) - (1.5 if n > 18 else 0.0) - k * 0.4)
+        if score > best_score:
+            best, best_score = text, score
+    return best or _tidy(clip_sents[0]["text"])
+
+
 def heuristic_pick(words: list[dict], sents: list[dict], n: int, min_len: int, max_len: int,
                    energy: np.ndarray | None, hop: float = 0.5) -> list[dict]:
     cands = []
@@ -214,9 +262,11 @@ def heuristic_pick(words: list[dict], sents: list[dict], n: int, min_len: int, m
     out = []
     for score, i, j in chosen:
         ws = words[sents[i]["i0"]: sents[j]["i1"] + 1]
-        first = sents[i]["text"].strip()
-        hook_words = first.split()
-        hook = " ".join(hook_words[:8]).rstrip(",;:") + ("…" if len(hook_words) > 8 else "")
+        line = _hook_line(sents[i:j + 1])
+        hook = _shorten(line)
+        title = line.rstrip(".,;:")
+        if len(title) > 70:
+            title = title[:70].rsplit(" ", 1)[0].rstrip(",;:") + "…"
         content = [_clean(w["w"]) for w in ws]
         freq = Counter(t for t in content if len(t) > 4 and t not in STOP and t.isalpha())
         tags = [t for t, _ in freq.most_common(4)]
@@ -225,7 +275,7 @@ def heuristic_pick(words: list[dict], sents: list[dict], n: int, min_len: int, m
         norm = 55 + 35 * ((score - lo) / (hi - lo) if hi > lo else 1)
         out.append({
             "start": sents[i]["s"], "end": sents[j]["e"],
-            "title": first[:70], "hook": hook,
+            "title": title, "hook": hook,
             "caption": " ".join(s["text"] for s in sents[i:i + 2])[:180],
             "hashtags": tags, "score": int(round(norm)),
             "reason": "Picked by the offline scorer (hook strength, energy, pace). Add a Claude API key for smarter picks.",

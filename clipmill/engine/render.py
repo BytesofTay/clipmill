@@ -52,11 +52,15 @@ def render_clip(src: str | Path, out: str | Path, start: float, end: float, word
         if f.exists():
             shutil.copy(f, fdir / f.name)
 
+    # sparse sources (screen recordings): seek back to the frame that is on screen at `start`
+    pad = media.lead_in(src, start)
+    vpre = f"fps={fps}:start_time=0,trim=start={pad:.3f},setpts=PTS-STARTPTS," if pad else f"fps={fps},"
+
     mode = framing.get("mode", "fill")
     chains: list[str] = []
     if mode == "fit":
         chains.append(
-            f"[0:v]fps={fps},split=2[a][b];"
+            f"[0:v]{vpre}split=2[a][b];"
             f"[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=12:2,"
             f"eq=brightness=-0.07:saturation=1.15,scale={OUT_W}:{OUT_H}[bg];"
             f"[b]scale={OUT_W}:-2:flags=lanczos[fg];"
@@ -80,11 +84,11 @@ def render_clip(src: str | Path, out: str | Path, start: float, end: float, word
                 pre = "sendcmd=f=crop.cmd,"
             else:
                 pre = ""
-            chains.append(f"[0:v]fps={fps},{pre}crop=w={cw}:h={ch}:x={x0}:y=0,"
+            chains.append(f"[0:v]{vpre}{pre}crop=w={cw}:h={ch}:x={x0}:y=0,"
                           f"scale={OUT_W}:{OUT_H}:flags=lanczos,setsar=1[base]")
         else:
             y0 = _even((src_h - ch) / 2) if ch < src_h else 0
-            chains.append(f"[0:v]fps={fps},crop=w={cw}:h={ch}:x=0:y={y0},"
+            chains.append(f"[0:v]{vpre}crop=w={cw}:h={ch}:x=0:y={y0},"
                           f"scale={OUT_W}:{OUT_H}:flags=lanczos,setsar=1[base]")
 
     chains.append("[base]ass=subs.ass:fontsdir=fonts[cap]")
@@ -95,7 +99,7 @@ def render_clip(src: str | Path, out: str | Path, start: float, end: float, word
         chains.append(f"color=c={_hex(br.get('progress_color'))}:s={OUT_W}x{ph}:r={fps}[bar];"
                       f"[{last}][bar]overlay=x='-w+w*t/{dur:.3f}':y=H-h:shortest=1[pb]")
         last = "pb"
-    inputs = ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(Path(src).resolve())]
+    inputs = ["-ss", f"{start - pad:.3f}", "-t", f"{dur + pad:.3f}", "-i", str(Path(src).resolve())]
     if logo and Path(logo).exists():
         shutil.copy(logo, workdir / "logo.png")
         size = int(br.get("logo_size", 140))
@@ -110,8 +114,11 @@ def render_clip(src: str | Path, out: str | Path, start: float, end: float, word
     args = [*inputs, "-filter_complex", ";".join(chains), "-map", "[vout]"]
     if meta.get("has_audio", True):
         args += ["-map", "0:a:0?"]
+        af = [f"atrim=start={pad:.3f}", "asetpts=PTS-STARTPTS"] if pad else []
         if settings.get("loudnorm", True):
-            args += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"]
+            af += ["loudnorm=I=-14:TP=-1.5:LRA=11", "aresample=48000"]
+        if af:
+            args += ["-af", ",".join(af)]
         args += ["-c:a", "aac", "-b:a", "160k", "-ar", "48000"]
     args += ["-c:v", "libx264", "-preset", str(settings.get("preset", "medium")),
              "-crf", str(settings.get("crf", 20)), "-profile:v", "high", "-r", str(fps),

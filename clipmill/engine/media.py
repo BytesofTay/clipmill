@@ -123,12 +123,47 @@ def extract_audio(src: str | Path, dst: str | Path, duration: float | None = Non
                duration, progress, "Extracting audio")
 
 
+def lead_in(src: str | Path, start: float) -> float:
+    """Seconds from the last video frame at or before `start` up to `start` (0 when frames are dense).
+
+    Screen recordings only store a frame when the picture changes, so a cut can land seconds after
+    the frame that is on screen. Seeking that much earlier lets ffmpeg hold the right picture from
+    the first instant of the clip instead of starting late."""
+    if start <= 0:
+        return 0.0
+    lo = max(0.0, start - 60.0)
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals",
+           f"{lo:.3f}%{start + 0.05:.3f}", "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(src)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    before = []
+    for line in out.splitlines():
+        try:
+            t = float(line.strip().strip(","))
+        except ValueError:
+            continue
+        if t <= start + 0.001:
+            before.append(t)
+    if not before:
+        return 0.0
+    gap = start - max(before)
+    return round(min(start, gap + 0.05), 3) if gap > 0.1 else 0.0
+
+
 def make_proxy(src: str | Path, dst: str | Path, start: float, end: float, progress: ProgressCb = None) -> None:
     """Small H.264 copy of a window of the source for the browser editor."""
-    run_ffmpeg(["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(src),
-                "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast",
+    pad = lead_in(src, start)
+    vf, af = "scale=-2:'min(720,ih)'", []
+    if pad:
+        vf = f"fps=30:start_time=0,trim=start={pad:.3f},setpts=PTS-STARTPTS," + vf
+        af = ["-af", f"atrim=start={pad:.3f},asetpts=PTS-STARTPTS"]
+    run_ffmpeg(["-ss", f"{start - pad:.3f}", "-t", f"{end - start + pad:.3f}", "-i", str(src),
+                "-vf", vf, *af, "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "27", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
-                "-ac", "2", "-movflags", "+faststart", str(dst)], end - start, progress, "Making the editor preview")
+                "-ac", "2", "-t", f"{end - start:.3f}", "-movflags", "+faststart", str(dst)],
+               end - start, progress, "Making the editor preview")
 
 
 def thumbnail(video: str | Path, dst: str | Path, t: float) -> None:

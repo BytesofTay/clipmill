@@ -12,6 +12,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 import requests
+from fastapi.concurrency import run_in_threadpool
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -191,10 +192,14 @@ async def create_project(file: UploadFile | None = File(None), url: str = Form("
             src_path, label = str(dest), label or Path(file.filename).stem
         elif path.strip():
             p = Path(path.strip().strip('"')).expanduser()
-            if not p.is_file() or p.suffix.lower() not in VIDEO_EXT:
+            if not await run_in_threadpool(p.is_file) or p.suffix.lower() not in VIDEO_EXT:
                 raise HTTPException(400, "That path is not a video file on this computer.")
             dest = pdir / f"source{p.suffix.lower()}"
-            shutil.copy2(p, dest)
+            try:  # in a thread: a slow disk or a macOS folder-permission prompt must not freeze the app
+                await run_in_threadpool(shutil.copy2, p, dest)
+            except OSError:
+                raise HTTPException(400, "Clipmill couldn't read that file. If macOS asked for permission "
+                                         "to the folder, allow it, or drag the video in instead.")
             src_path, label = str(dest), label or p.stem
         elif url.strip():
             if not re.match(r"^https?://", url.strip()):
