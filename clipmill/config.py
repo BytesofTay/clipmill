@@ -27,6 +27,9 @@ DEFAULT_SETTINGS = {
     # AI
     "anthropic_api_key": "",
     "claude_model": "claude-sonnet-5-5",
+    # optional: send the picker's request through a modelmux gateway instead of straight to Claude
+    "modelmux_url": "",              # e.g. http://localhost:8787
+    "modelmux_route": "quality",     # a modelmux route name, or "provider/model" to pin one model
     # transcription
     "whisper_model": "small",        # tiny | base | small | medium | large-v3 | large-v3-turbo
     "whisper_device": "auto",        # auto | cpu | cuda

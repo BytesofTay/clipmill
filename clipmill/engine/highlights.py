@@ -86,14 +86,13 @@ TOOL = {
 }
 
 
-def _claude_window(client, model: str, sents: list[dict], n: int, min_len: int, max_len: int,
-                   language: str) -> list[dict]:
+def _prompt(sents: list[dict], n: int, min_len: int, max_len: int, language: str, closing: str) -> str:
     lines = "\n".join(f"[{s['s']:.1f}-{s['e']:.1f}] {s['text']}" for s in sents)
     lang_note = ""
     if language and language != "en":
         lang_note = (f"\n- The transcript language code is '{language}'. Write hook, title, caption "
                      f"and hashtags in that language.")
-    prompt = f"""Here is a video transcript. Each line is one sentence: [start-end] text, times in seconds.
+    return f"""Here is a video transcript. Each line is one sentence: [start-end] text, times in seconds.
 
 <transcript>
 {lines}
@@ -114,7 +113,26 @@ Rules:
 - emphasis: 2-8 single words spoken in the clip that carry its meaning (they get highlighted in captions).
 - If there are fewer than {n} good moments, return fewer.{lang_note}
 
-Call submit_clips with your picks, best first."""
+{closing}"""
+
+
+def _windows(sents: list[dict]) -> list[list[dict]]:
+    """~25k words per request keeps prompts well inside the context window."""
+    windows, cur, count = [], [], 0
+    for s in sents:
+        cur.append(s)
+        count += len(s["text"].split())
+        if count > 25000:
+            windows.append(cur)
+            cur, count = cur[-20:], 0  # small overlap
+    if cur:
+        windows.append(cur)
+    return windows
+
+
+def _claude_window(client, model: str, sents: list[dict], n: int, min_len: int, max_len: int,
+                   language: str) -> list[dict]:
+    prompt = _prompt(sents, n, min_len, max_len, language, "Call submit_clips with your picks, best first.")
     resp = client.messages.create(
         model=model,
         max_tokens=16000,  # thinking counts toward this
@@ -135,16 +153,7 @@ def claude_pick(sents: list[dict], n: int, min_len: int, max_len: int, api_key: 
     import anthropic
 
     client = anthropic.Anthropic(api_key=api_key, max_retries=3, timeout=300)
-    # ~25k words per request keeps prompts well inside the context window
-    windows, cur, count = [], [], 0
-    for s in sents:
-        cur.append(s)
-        count += len(s["text"].split())
-        if count > 25000:
-            windows.append(cur)
-            cur, count = cur[-20:], 0  # small overlap
-    if cur:
-        windows.append(cur)
+    windows = _windows(sents)
     per = n if len(windows) == 1 else math.ceil(n * 1.5 / len(windows)) + 1
     picks: list[dict] = []
     for i, win in enumerate(windows):
@@ -152,6 +161,67 @@ def claude_pick(sents: list[dict], n: int, min_len: int, max_len: int, api_key: 
             progress(i / len(windows), f"Claude is reading the transcript ({i + 1}/{len(windows)})")
         picks.extend(_claude_window(client, model, win, per, min_len, max_len, language))
     return picks
+
+
+# ---------------------------------------------------------------- modelmux gateway
+
+def modelmux_pick(sents: list[dict], n: int, min_len: int, max_len: int, url: str, route: str,
+                  language: str, progress: Callable | None = None) -> tuple[list[dict], dict]:
+    """Pick clips through a modelmux gateway (https://github.com/BytesofTay/modelmux).
+
+    The gateway chooses the model for the route, retries and falls back when a provider fails, and
+    checks the reply against the clip schema before it gets here. Returns (clips, info), where info
+    says which model answered, what it cost and how many attempts failed on the way."""
+    import json
+
+    import requests
+
+    base = url.strip().rstrip("/")
+    windows = _windows(sents)
+    per = n if len(windows) == 1 else math.ceil(n * 1.5 / len(windows)) + 1
+    picks: list[dict] = []
+    info: dict = {"provider": None, "model": None, "cost_usd": 0.0, "latency_ms": 0, "failed_attempts": 0}
+    for i, win in enumerate(windows):
+        if progress:
+            progress(i / len(windows), f"modelmux is reading the transcript ({i + 1}/{len(windows)})")
+        body: dict = {
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": _prompt(win, per, min_len, max_len, language,
+                                                    'Reply with one JSON object {"clips": [...]}, best first.')},
+            ],
+            "max_tokens": 8000,
+            "timeout_ms": 240_000,  # a whole transcript takes longer than the gateway's 30 s default
+            "json_schema": TOOL["input_schema"],
+        }
+        if route.strip():
+            body["model" if "/" in route else "route"] = route.strip()
+        try:
+            r = requests.post(f"{base}/v1/chat", json=body, timeout=(10, 900))
+        except requests.RequestException as e:
+            raise RuntimeError(f"couldn't reach modelmux at {base} ({type(e).__name__})") from None
+        try:
+            data = r.json()
+        except ValueError:
+            raise RuntimeError(f"modelmux at {base} answered HTTP {r.status_code} without JSON") from None
+        attempts = data.get("attempts") or []
+        if r.status_code != 200:
+            why = "; ".join(f"{a.get('provider')}/{a.get('model')}: {a.get('error') or a.get('outcome')}"
+                            for a in attempts[:4])
+            raise RuntimeError(f"modelmux: {data.get('error', f'HTTP {r.status_code}')}" + (f" ({why})" if why else ""))
+        parsed = data.get("parsed")
+        if not isinstance(parsed, dict):
+            parsed = json.loads(data.get("content") or "{}")
+        clips = parsed.get("clips", []) if isinstance(parsed, dict) else []
+        picks.extend(c for c in clips if isinstance(c, dict) and "start" in c and "end" in c)
+        info["provider"], info["model"] = data.get("provider"), data.get("model")
+        info["latency_ms"] += int(data.get("latencyMs") or 0)
+        info["failed_attempts"] += sum(1 for a in attempts if a.get("outcome") not in ("ok", "skipped"))
+        cost = data.get("costUsd")
+        info["cost_usd"] = None if cost is None or info["cost_usd"] is None else round(info["cost_usd"] + cost, 6)
+    if not picks:
+        raise RuntimeError("modelmux returned no clips")
+    return picks, info
 
 
 # ---------------------------------------------------------------- heuristic
@@ -302,8 +372,12 @@ def _snap(c: dict, sents: list[dict], min_len: int, max_len: int) -> tuple[int, 
 
 
 def pick_clips(transcript: dict, n: int, min_len: int, max_len: int, settings: dict,
-               energy: np.ndarray | None = None, progress: Callable | None = None) -> tuple[list[dict], str]:
-    """Returns (clips, method). Each clip has start/end snapped to sentence boundaries."""
+               energy: np.ndarray | None = None, progress: Callable | None = None,
+               details: dict | None = None) -> tuple[list[dict], str]:
+    """Returns (clips, method). Each clip has start/end snapped to sentence boundaries.
+
+    Order: a modelmux gateway if one is set, then Claude directly if there is a key, then the
+    offline scorer. `details` (if given) is filled with which model answered and its cost."""
     words = [w for seg in transcript.get("segments", []) for w in seg["words"]]
     sents = sentences(words)
     if not sents:
@@ -315,7 +389,20 @@ def pick_clips(transcript: dict, n: int, min_len: int, max_len: int, settings: d
     method = "heuristic"
     raw: list[dict] = []
     key = settings.get("anthropic_api_key", "")
-    if key:
+    mux = str(settings.get("modelmux_url") or "").strip()
+    if mux:
+        try:
+            raw, info = modelmux_pick(sents, n, min_len, max_len, mux, str(settings.get("modelmux_route") or ""),
+                                      transcript.get("language", ""), progress)
+            method = "modelmux"
+            if details is not None:
+                details.update(info)
+        except Exception as e:  # gateway down or every model failed: fall through to the next picker
+            print(f"modelmux could not pick clips, trying the next picker: {type(e).__name__}: {e}")
+            if progress:
+                progress(0.5, "modelmux unavailable; trying the next picker")
+            raw = []
+    if not raw and key:
         try:
             raw = claude_pick(sents, n, min_len, max_len, key, settings.get("claude_model"),
                               transcript.get("language", ""), progress)

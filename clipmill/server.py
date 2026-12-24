@@ -161,8 +161,32 @@ def put_settings(patch: dict = Body(...)) -> dict:
     patch = dict(patch)
     if "anthropic_api_key" in patch and "•" in str(patch["anthropic_api_key"]):
         patch.pop("anthropic_api_key")
+    if "modelmux_url" in patch:
+        patch["modelmux_url"] = _gateway_url(str(patch["modelmux_url"]))
     save_settings(patch)
     return get_settings()
+
+
+def _gateway_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if url and not re.match(r"^https?://[^\s/]+(:\d+)?(/\S*)?$", url):
+        raise HTTPException(400, "The modelmux address must look like http://localhost:8787")
+    return url
+
+
+@app.post("/api/modelmux/test")
+def test_modelmux(body: dict = Body(...)) -> dict:
+    """Ask a modelmux gateway what it can do, so Settings can show it before anything is saved."""
+    base = _gateway_url(str(body.get("url", "")))
+    if not base:
+        raise HTTPException(400, "Enter the modelmux address first.")
+    try:
+        health = requests.get(f"{base}/health", timeout=5).json()
+        routes = requests.get(f"{base}/v1/routes", timeout=5).json()
+    except (requests.RequestException, ValueError):
+        raise HTTPException(502, f"Couldn't reach modelmux at {base}. Is it running?") from None
+    return {"ok": bool(health.get("ok")), "providers": health.get("providers", []),
+            "routes": sorted((routes.get("routes") or {}).keys()), "default_route": routes.get("defaultRoute")}
 
 
 # ------------------------------------------------------------------ projects

@@ -67,6 +67,19 @@ Get an API key at https://console.anthropic.com, then paste it in **Settings > C
 
 You can also set the key with the `ANTHROPIC_API_KEY` environment variable.
 
+### Or pick through a modelmux gateway (optional)
+
+[modelmux](https://github.com/BytesofTay/modelmux) is a small gateway that sits in front of OpenAI, Anthropic, Google and OpenRouter. Point Clipmill at one and the picker's request goes through it instead of straight to Claude:
+
+- it chooses the model for the route you name (`quality`, `fast`, or a pinned `provider/model`)
+- if a provider is down or rate-limited it retries, then falls back to the next one
+- it checks the reply against Clipmill's clip schema before returning it
+- each project page shows which model picked the moments and what the request cost
+
+Start modelmux (`npm run dev`, with your provider keys in its `.env`), then in **Settings > AI moment picker** enter its address (for example `http://localhost:8787`) and press **Test connection**. The keys stay in modelmux; Clipmill only stores the address. If the gateway can't be reached or every model fails, Clipmill uses your Claude key if there is one, then the offline scorer.
+
+Needs a modelmux version that accepts `timeout_ms` (older ones cut long transcripts off at 30 seconds).
+
 ## Connect your accounts
 
 Everything is on the **Accounts** page, with the exact redirect URIs to copy. Summary:
@@ -141,6 +154,7 @@ assets/fonts/       caption fonts (SIL Open Font License / Apache 2.0, see asset
 assets/models/      OpenCV face cascade (Intel license, included in the file)
 data/               created at runtime: database, projects, rendered clips, settings, account tokens
 inbox/              default Autopilot watch folder
+tests/              unit tests: python -m unittest discover -s tests
 ```
 
 Account tokens and your API key are stored in plain text in `data/`, so keep that folder private. The server only listens on this computer (127.0.0.1) and refuses changes sent by other websites. Interactive API docs are at http://localhost:8765/api/docs.

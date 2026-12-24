@@ -404,7 +404,7 @@ async function viewProject(pid) {
     const busy = ['queued', 'processing'].includes(p.status);
     $('#ph', el).innerHTML = `<div class="head"><a class="btn ghost sm" href="#/">← Projects</a></div>
       <div class="head"><div class="grow"><h1>${esc(p.name)}</h1>
-        <div class="sub">${p.duration ? fmtDur(p.duration) + ' · ' : ''}${p.width ? `${p.width}×${p.height} · ` : ''}${p.language ? p.language.toUpperCase() + ' · ' : ''}${p.options?.method === 'claude' ? 'Moments picked by Claude' : p.options?.method === 'heuristic' ? 'Moments picked by the offline scorer' : ''}</div></div>
+        <div class="sub">${p.duration ? fmtDur(p.duration) + ' · ' : ''}${p.width ? `${p.width}×${p.height} · ` : ''}${p.language ? p.language.toUpperCase() + ' · ' : ''}${p.options?.method === 'modelmux' ? esc(`Moments picked by ${p.options.picker?.model || 'a model'} via modelmux` + (p.options.picker?.cost_usd != null ? ` · $${(+p.options.picker.cost_usd).toFixed(4)}` : '')) : p.options?.method === 'claude' ? 'Moments picked by Claude' : p.options?.method === 'heuristic' ? 'Moments picked by the offline scorer' : ''}</div></div>
         ${pill(p.status)}
         ${p.status === 'error' ? '<button class="btn sm" id="retry">Try again</button>' : ''}
         <button class="btn sm bad" id="del">Delete</button></div>`;
@@ -986,7 +986,11 @@ async function viewSettings() {
     <div class="card" style="display:grid;gap:14px"><h2>AI moment picker</h2>
       <div class="sub">With a Claude API key, Claude reads the transcript and picks the moments, writes hooks, titles, captions and hashtags. Without one, an offline scorer picks moments from hooks, pace and energy.</div>
       <div class="grid2"><label class="f">Claude API key ${s.has_api_key ? '<span class="pill ok">saved</span>' : ''}<input type="password" id="key" value="${esc(s.anthropic_api_key)}" placeholder="sk-ant-…"></label>
-        <label class="f">Model<select id="model">${opt('claude-sonnet-5-5', s.claude_model, 'Claude Sonnet 5.5 (fast, recommended)')}${opt('claude-opus-5-5', s.claude_model, 'Claude Opus 5.5 (sharpest picks)')}${opt('claude-haiku-5-5', s.claude_model, 'Claude Haiku 5.5 (cheapest)')}</select></label></div></div>
+        <label class="f">Model<select id="model">${opt('claude-sonnet-5-5', s.claude_model, 'Claude Sonnet 5.5 (fast, recommended)')}${opt('claude-opus-5-5', s.claude_model, 'Claude Opus 5.5 (sharpest picks)')}${opt('claude-haiku-5-5', s.claude_model, 'Claude Haiku 5.5 (cheapest)')}</select></label></div>
+      <div class="sub">Optional: send the picker through a <a href="https://github.com/BytesofTay/modelmux" target="_blank" rel="noopener">modelmux</a> gateway instead. It chooses the model, falls back to another provider if one fails, and reports what each video cost. If it can't be reached, Clipmill uses the Claude key above, then the offline scorer.</div>
+      <div class="grid2"><label class="f">modelmux address<input type="text" id="mmu" value="${esc(s.modelmux_url || '')}" placeholder="http://localhost:8787"></label>
+        <label class="f">Route or model<input type="text" id="mmr" value="${esc(s.modelmux_route || '')}" placeholder="quality, fast, or provider/model"></label></div>
+      <div class="row"><button class="btn" id="mmt">Test connection</button><span class="sub" id="mmo"></span></div></div>
     <div class="card" style="display:grid;gap:14px"><h2>Transcription</h2>
       <div class="grid3"><label class="f">Whisper model<select id="wm">${['tiny', 'base', 'small', 'medium', 'large-v3-turbo', 'large-v3'].map(v => opt(v, s.whisper_model, { tiny: 'tiny (fastest)', small: 'small (good default)', 'large-v3-turbo': 'large-v3-turbo (best with a GPU)' }[v])).join('')}</select></label>
         <label class="f">Run on<select id="dev">${opt('auto', s.whisper_device, 'Auto (GPU if available)')}${opt('cpu', s.whisper_device, 'CPU')}${opt('cuda', s.whisper_device, 'NVIDIA GPU (CUDA)')}</select></label>
@@ -1001,8 +1005,15 @@ async function viewSettings() {
         <label class="f">Instagram Graph API version<input type="text" id="igv" value="${esc(s.instagram_api_version)}"></label></div>
       <div class="row"><span style="flex:1"></span><button class="btn pri" id="sv">Save settings</button></div></div>`);
   $('#crf', el).oninput = e => { $('#crfo', el).textContent = e.target.value; };
+  $('#mmt', el).onclick = async () => {
+    const out = $('#mmo', el); out.textContent = 'Checking…';
+    try {
+      const r = await api('/api/modelmux/test', { method: 'POST', body: { url: $('#mmu', el).value.trim() } });
+      out.textContent = `Connected. Providers with keys: ${r.providers.join(', ') || 'none'}. Routes: ${r.routes.join(', ')}.`;
+    } catch (e) { out.textContent = e.message || 'Could not connect.'; }
+  };
   $('#sv', el).onclick = async () => {
-    const body = { anthropic_api_key: $('#key', el).value.trim(), claude_model: $('#model', el).value, whisper_model: $('#wm', el).value,
+    const body = { anthropic_api_key: $('#key', el).value.trim(), claude_model: $('#model', el).value, modelmux_url: $('#mmu', el).value.trim(), modelmux_route: $('#mmr', el).value.trim(), whisper_model: $('#wm', el).value,
       whisper_device: $('#dev', el).value, language: $('#lang', el).value.trim(), clips_per_video: +$('#cpv', el).value,
       min_len: +$('#mn', el).value, max_len: +$('#mx', el).value, fps: +$('#fps', el).value, crf: +$('#crf', el).value,
       preset: $('#pre', el).value, loudnorm: $('#ln', el).checked, youtube_privacy: $('#yp', el).value, instagram_api_version: $('#igv', el).value.trim() };

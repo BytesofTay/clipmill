@@ -101,11 +101,12 @@ def process_project(job: dict) -> None:
     n = int(opts.get("clips") or settings["clips_per_video"])
     min_len = int(opts.get("min_len") or settings["min_len"])
     max_len = int(opts.get("max_len") or settings["max_len"])
+    picker: dict = {}
     picks, method = highlights.pick_clips(transcript, n, min_len, max_len, settings, energy,
-                                          lambda f, msg: _project_progress(pid, msg, 0.6 + 0.05 * f))
+                                          lambda f, msg: _project_progress(pid, msg, 0.6 + 0.05 * f), picker)
     if not picks:
         raise RuntimeError("No usable speech was found to make clips from.")
-    db.update("projects", pid, {"options": {**opts, "method": method}})
+    db.update("projects", pid, {"options": {**opts, "method": method, "picker": picker if method == "modelmux" else None}})
 
     words = stt.flat_words(transcript)
     tid = opts.get("template_id") or settings["default_template"]
